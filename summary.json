@@ -1,0 +1,13 @@
+{
+  "local_deterministic_exact_controls": 18,
+  "local_growth_crashes_controlled": 50,
+  "existing_surfaces_preserved": 40,
+  "whole_file_remote_exact_controls": 4,
+  "remote_growth_crashes_controlled": 4,
+  "persistent_transport_already_controlled": 2,
+  "export_exact_controls": 6,
+  "export_existing_files_preserved": 8,
+  "export_false_success_prevented": 6,
+  "export_corrupt_file_overwrites_prevented": 4,
+  "export_new_partial_files_prevented": 2
+}

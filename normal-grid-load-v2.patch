@@ -1,0 +1,142 @@
+diff --git a/volume-cartographer/core/include/vc/core/util/GridStore.hpp b/volume-cartographer/core/include/vc/core/util/GridStore.hpp
+index 7774445..b6c3f07 100644
+--- a/volume-cartographer/core/include/vc/core/util/GridStore.hpp
++++ b/volume-cartographer/core/include/vc/core/util/GridStore.hpp
+@@ -36,6 +36,12 @@ public:
+ 
+     GridStore(const cv::Rect& bounds, int cell_size);
+     explicit GridStore(const std::string& path);
++    // Optional fail-closed read handler for a normal-grid slice: decoding a
++    // corrupt local payload reports the reason once and answers that query
++    // as unreadable. The owning volume must reject any resulting artifact.
++    // The existing one-argument constructor retains strict exceptions.
++    using LocalReadFailure = std::function<void(const std::string&)>;
++    GridStore(const std::string& path, LocalReadFailure failed);
+     // A read-only store over a remote file read a part at a time: each query
+     // first fetches what its region needs (see RemoteGridFile). Its `meta` is
+     // not read. The store reads one version of the file only (the one the
+diff --git a/volume-cartographer/core/src/GridStore.cpp b/volume-cartographer/core/src/GridStore.cpp
+index 05309cb..f9ad422 100644
+--- a/volume-cartographer/core/src/GridStore.cpp
++++ b/volume-cartographer/core/src/GridStore.cpp
+@@ -136,8 +136,29 @@ public:
+         return range;
+     }
+ 
++    void setLocalReadFailure(GridStore::LocalReadFailure failed) {
++        local_read_failure_ = std::move(failed);
++    }
++
+     void collect_query_results(const cv::Rect& query_rect, GridStore::QueryScratch& scratch,
+                                bool* read_failed = nullptr) const {
++        if (!local_failed_.load(std::memory_order_acquire)) {
++            try {
++                collect_query_results_impl(query_rect, scratch, read_failed);
++                return;
++            } catch (const std::runtime_error& e) {
++                if (!local_read_failure_) throw;
++                recordLocalReadFailure(e.what());
++            }
++        }
++        // Never expose the prefix already decoded by a failed query.
++        scratch.ids.clear();
++        scratch.results.clear();
++        if (read_failed) *read_failed = true;
++    }
++
++    void collect_query_results_impl(const cv::Rect& query_rect, GridStore::QueryScratch& scratch,
++                                    bool* read_failed) const {
+         if (read_failed) *read_failed = false;
+         scratch.ids.clear();
+         scratch.results.clear();
+@@ -221,6 +242,17 @@ public:
+     }
+ 
+     std::vector<std::shared_ptr<std::vector<cv::Point>>> get_all() const {
++        if (local_failed_.load(std::memory_order_acquire)) return {};
++        try {
++            return get_all_impl();
++        } catch (const std::runtime_error& e) {
++            if (!local_read_failure_) throw;
++            recordLocalReadFailure(e.what());
++            return {};
++        }
++    }
++
++    std::vector<std::shared_ptr<std::vector<cv::Point>>> get_all_impl() const {
+         std::vector<std::shared_ptr<std::vector<cv::Point>>> result;
+         if (read_only_) {
+             if (remote_) {
+@@ -932,8 +964,20 @@ private:
+     std::unique_ptr<MmappedData> mmapped_data_;
+     std::shared_ptr<RemoteGridFile> remote_;
+     GridStore::RemoteEvents events_;
++    GridStore::LocalReadFailure local_read_failure_;
++    mutable std::atomic<bool> local_failed_{false};
+     mutable std::atomic<uint64_t> generation_{0};
+ 
++    void recordLocalReadFailure(const std::string& why) const {
++        // A whole slice is immutable for this volume. Do not retry corrupted
++        // bytes or silently choose another version; invalidate cached answers
++        // and notify the owner's existing failed-read publication guard.
++        if (!local_failed_.exchange(true, std::memory_order_acq_rel)) {
++            generation_.fetch_add(1, std::memory_order_acq_rel);
++            local_read_failure_(why);
++        }
++    }
++
+     // Fetches what a query needs. A failure is retried once, except a change of
+     // the remote file's version (Changed): the slice is pinned to the version
+     // it was first read at, and another version is never read for it. When it
+@@ -997,6 +1041,11 @@ GridStore::GridStore(const std::string& path)
+     meta = pimpl_->meta_;
+ }
+ 
++GridStore::GridStore(const std::string& path, LocalReadFailure failed)
++    : GridStore(path) {
++    pimpl_->setLocalReadFailure(std::move(failed));
++}
++
+ GridStore::GridStore(std::shared_ptr<RemoteGridFile> remote, RemoteEvents events)
+     : pimpl_(std::make_unique<GridStoreImpl>(cv::Rect(), 1)) {
+     pimpl_->load_remote(std::move(remote), std::move(events));
+diff --git a/volume-cartographer/core/src/NormalGridVolume.cpp b/volume-cartographer/core/src/NormalGridVolume.cpp
+index df986cd..20dfdc4 100644
+--- a/volume-cartographer/core/src/NormalGridVolume.cpp
++++ b/volume-cartographer/core/src/NormalGridVolume.cpp
+@@ -33,6 +33,7 @@
+ #include <shared_mutex>
+ #include <functional>
+ #include <system_error>
++#include <syncstream>
+ #include <thread>
+ #include <unordered_set>
+ 
+@@ -990,7 +991,26 @@
+                 }
+                 if (pinned && !pinned->token.empty() && !pin_slice(rel, {false, pinned->token}))
+                     return unavailable("changed on the server since it was first read");
+-                grid_store = std::make_shared<GridStore>(grid_path);
++                // A whole slice can download/open successfully but contain an
++                // unreadable header or malformed metadata. GridStore throws in
++                // those cases, including from a Ceres/OpenMP worker. Mark its
++                // cached null entry as failed, not genuinely missing; GrowPatch
++                // already refuses snapshots and final output when reads failed.
++                // Capture shared state, not the volume: a caller may hold the
++                // GridStore after the NormalGridVolume has gone out of scope.
++                const auto reportBadFile = [failures = read_failures, grid_path](const std::string& why) {
++                    failures->fetch_add(1, std::memory_order_relaxed);
++                    std::osyncstream(std::cerr) << "normal-grid file read failed for " << grid_path << ": " << why << '\n';
++                };
++                try {
++                    grid_store = std::make_shared<GridStore>(grid_path, reportBadFile);
++                } catch (const std::runtime_error& e) {
++                    reportBadFile(e.what());
++                    return null_entry(true);
++                } catch (const nlohmann::json::exception& e) {
++                    reportBadFile(e.what());
++                    return null_entry(true);
++                }
+             }
+ 
+             // if (plane_idx == 0) { // XY plane

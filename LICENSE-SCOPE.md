@@ -1,0 +1,1 @@
+Original standalone scripts and other original additions are made available under MIT. Modified Volume Cartographer upstream source and combined derivative work remain GPLv3-or-later; its LICENSE and NOTICE are in the evidence archive. Derived comparisons are CC BY-NC 4.0 with attribution. No original data or compiled library redistributed.

@@ -1,0 +1,105 @@
+diff --git a/volume-cartographer/apps/src/vc_ngrids.cpp b/volume-cartographer/apps/src/vc_ngrids.cpp
+index 70af5b2..262132f 100644
+--- a/volume-cartographer/apps/src/vc_ngrids.cpp
++++ b/volume-cartographer/apps/src/vc_ngrids.cpp
+@@ -40,6 +40,7 @@
+ #endif
+ #include <random>
+ #include <sstream>
++#include <system_error>
+ 
+ namespace fs = std::filesystem;
+ namespace po = boost::program_options;
+@@ -283,10 +284,11 @@ static CropBox3i crop_from_args(const std::vector<int>& v) {
+ 
+ // A private file of this run's own, beside `target`: created exclusively (an
+ // existing file of that name, anyone's, is never truncated or taken over),
+-// readable by its owner only, and removed by this object.
++// private by default (or using normal output permissions for a staged result),
++// and removed by this object.
+ class PrivateFile {
+ public:
+-    PrivateFile(const fs::path& target, const std::string& role)
++    PrivateFile(const fs::path& target, const std::string& role, bool for_output = false)
+     {
+         std::random_device rd;
+         for (int attempt = 0; attempt < 100; ++attempt) {
+@@ -295,7 +297,7 @@ public:
+             fs::path candidate = target;
+             candidate += "." + role + ".tmp." + suffix;
+ #ifndef _WIN32
+-            const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++            const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, for_output ? 0666 : 0600);
+             if (fd < 0) {
+                 if (errno == EEXIST) continue;
+                 throw std::runtime_error("Failed to create " + candidate.string() + ": " + std::strerror(errno));
+@@ -1024,9 +1026,9 @@ static void throw_if_normal_grid_reads_failed(const vc::core::util::NormalGridVo
+ 
+ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, const std::optional<CropBox3i>& crop_opt) {
+     // Every path in the crop is read, so range reads could save nothing: the
+-    // slices are read whole, as without them (main's export, unchanged: the
+-    // memory, disk and access it takes, and a slice that cannot be read
+-    // left out of the PLY, as it always was).
++    // slices are read whole. A missing slice and a failed fetch are not the
++    // same: only the former may be skipped. Stage beside the destination;
++    // a failed read must never overwrite a previously valid visualization.
+     vc::core::util::NormalGridVolume ngv(input_dir.string(), vc::core::util::NormalGridVolume::Reads::Whole);
+     const int sparse_volume = ngv.metadata().value("sparse-volume", 1);
+ 
+@@ -1037,7 +1039,8 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
+                   std::numeric_limits<int>::max() / 4),
+     });
+ 
+-    PlyWriter ply(out_ply);
++    PrivateFile staged(out_ply, "vis-ply", true);
++    PlyWriter ply(staged.path());
+     ply.begin_ascii_streaming();
+ 
+     struct PlaneCfg {
+@@ -1060,12 +1063,32 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
+ 
+         for (int slice = slice_start; slice < crop_max; slice += std::max(1, sparse_volume)) {
+             auto grid = ngv.query_nearest(point_for_slice_query(cv::Point3f(0.f, 0.f, 0.f), pc.plane_idx, slice), pc.plane_idx);
++            throw_if_normal_grid_reads_failed(ngv, out_ply);
+             if (!grid) continue;
+             add_gridstore_paths_as_ply_polylines(ply, *grid, pc.plane_idx, slice, crop, pc.color_bgr);
++            throw_if_normal_grid_reads_failed(ngv, out_ply);
+         }
+     }
+ 
+     ply.end_streaming();
++    // Preserve the mode of an existing regular file, and do not replace a
++    // link or another object type. A new stage used normal umask permissions.
++    std::error_code status_error;
++    const auto target_status = fs::symlink_status(out_ply, status_error);
++    if (status_error && status_error != std::errc::no_such_file_or_directory)
++        throw std::system_error(status_error, "cannot inspect visualization destination");
++    if (fs::exists(target_status)) {
++        if (!fs::is_regular_file(target_status))
++            throw std::runtime_error("refusing to replace non-regular visualization destination " + out_ply.string());
++        // Do not bypass the access check the old direct in/out writer made.
++        // Renaming alone can replace a read-only file in a writable directory.
++        std::fstream previous(out_ply, std::ios::in | std::ios::out | std::ios::binary);
++        if (!previous)
++            throw std::runtime_error("cannot replace non-writable visualization destination " + out_ply.string());
++        previous.close();
++        fs::permissions(staged.path(), target_status.permissions(), fs::perm_options::replace);
++    }
++    fs::rename(staged.path(), out_ply);
+ }
+ 
+ static bool looks_like_normals_zarr_root(const fs::path& input_dir) {
+@@ -2537,7 +2560,12 @@ static int run(int argc, char** argv) {
+             if (surf_path.has_value()) {
+                 throw std::runtime_error("--surf is only supported with normals zarr input (--input <zarr_root>) for --vis-ply");
+             }
+-            run_vis_ply(input_dir, fs::path(vm["vis-ply"].as<std::string>()), crop);
++            try {
++                run_vis_ply(input_dir, fs::path(vm["vis-ply"].as<std::string>()), crop);
++            } catch (const std::exception& e) {
++                std::cerr << "Error: normal-grid visualization failed: " << e.what() << std::endl;
++                return 1;
++            }
+         }
+         return 0;
+     }
